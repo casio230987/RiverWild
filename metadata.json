@@ -1,0 +1,6 @@
+{
+  "name": "RIVERWILD",
+  "description": "Real-time WebGL2 procedural tropical mountain flight with endless streaming terrain, flowing rivers, instanced canopy, and volumetric god rays.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
