@@ -11,7 +11,9 @@
  */
 
 import * as THREE from 'three';
-import { CHUNK_SIZE, sampleRiverAtZ } from '../world/math';
+import { CHUNK_SIZE, getCoffeeShopSites, sampleRiverAtZ } from '../world/math';
+import { createCoffeeShopGeometries } from '../world/coffeeShopGeometry';
+import { createCoffeeShopMaterial, type SharedLightingUniforms } from './shaders';
 import {
   MACRO_CHUNK_SIZE,
   type ChunkJobRequest,
@@ -40,6 +42,7 @@ export interface ActiveChunkRecord {
   riverMesh: THREE.Mesh | null;
   vegMeshes: THREE.InstancedMesh[];
   boulderMeshes: THREE.InstancedMesh[];
+  coffeeShop: THREE.Mesh | null;
   fadeTerrainMat: THREE.ShaderMaterial | null;
   fadeRiverMat: THREE.ShaderMaterial | null;
   vegInstanceCount: number;
@@ -183,6 +186,8 @@ export class ChunkStreamer {
   private macroRiverMaterial: THREE.ShaderMaterial;
   private vegGeos: VegetationGeometrySet;
   private boulderGeos: BoulderGeometrySet;
+  private coffeeShopGeos: THREE.BufferGeometry[];
+  private coffeeShopMaterial: THREE.ShaderMaterial;
 
   private workers: Worker[] = [];
   private workerBusy: boolean[] = [];
@@ -221,6 +226,7 @@ export class ChunkStreamer {
     boulderGeos: BoulderGeometrySet,
     seedNum: number,
     isSoftwareGl: boolean,
+    lighting: SharedLightingUniforms,
   ) {
     this.opaqueGroup = opaqueGroup;
     this.riverGroup = riverGroup;
@@ -233,6 +239,8 @@ export class ChunkStreamer {
     this.vegGeos = vegGeos;
     this.boulderGeos = boulderGeos;
     this.seedNum = seedNum;
+    this.coffeeShopGeos = createCoffeeShopGeometries(seedNum);
+    this.coffeeShopMaterial = createCoffeeShopMaterial(lighting);
 
     // Off-thread worker pool keeps both detail and 5x macro mountain streaming fast
     const workerCount = isSoftwareGl
@@ -250,6 +258,10 @@ export class ChunkStreamer {
   }
 
   public setSeed(seedNum: number, originX: number, originZ: number): void {
+    if (this.seedNum !== seedNum) {
+      for (const geometry of this.coffeeShopGeos) geometry.dispose();
+      this.coffeeShopGeos = createCoffeeShopGeometries(seedNum);
+    }
     this.seedNum = seedNum;
     this.epoch++;
     this.frameCounter = 0;
@@ -685,6 +697,7 @@ export class ChunkStreamer {
         chunk.terrainGroup.visible = inShadowBox;
         if (inShadowBox) {
           chunk.terrainMesh.material = shadowTerrainMat;
+          if (chunk.coffeeShop) chunk.coffeeShop.material = shadowTerrainMat;
           for (let i = 0; i < chunk.vegMeshes.length; i++) {
             chunk.vegMeshes[i].visible = this.vegetationEnabled;
             chunk.vegMeshes[i].material = shadowFoliageMat;
@@ -697,6 +710,7 @@ export class ChunkStreamer {
       } else {
         chunk.terrainGroup.visible = chunk.inView;
         chunk.terrainMesh.material = chunk.fadeTerrainMat ?? this.terrainMaterial;
+        if (chunk.coffeeShop) chunk.coffeeShop.material = this.coffeeShopMaterial;
         for (let i = 0; i < chunk.vegMeshes.length; i++) {
           chunk.vegMeshes[i].visible = chunk.vegVisible && this.vegetationEnabled;
           chunk.vegMeshes[i].material = this.foliageMaterial;
@@ -729,6 +743,10 @@ export class ChunkStreamer {
     const maxMacroDist = mountainRadius + MACRO_CHUNK_SIZE * 2.0;
 
     for (const chunk of this.detailChunks.values()) {
+      if (chunk.coffeeShop) {
+        chunk.coffeeShop.visible = !enabled;
+        if (!enabled) chunk.coffeeShop.material = this.coffeeShopMaterial;
+      }
       if (enabled) {
         const relX = chunk.cx * CHUNK_SIZE - this.originOffsetX + CHUNK_SIZE * 0.5;
         const relZ = chunk.cz * CHUNK_SIZE - this.originOffsetZ + CHUNK_SIZE * 0.5;
@@ -929,8 +947,20 @@ export class ChunkStreamer {
     const boulderMeshes: THREE.InstancedMesh[] = [];
     let vegInstanceCount = 0;
     let boulderInstanceCount = 0;
+    let coffeeShop: THREE.Mesh | null = null;
 
     if (!resp.isMacro) {
+      const sites = getCoffeeShopSites(this.seedNum);
+      const siteIndex = sites.findIndex(site =>
+        Math.floor(site.x / CHUNK_SIZE) === resp.cx && Math.floor(site.z / CHUNK_SIZE) === resp.cz);
+      if (siteIndex >= 0) {
+        const site = sites[siteIndex];
+        coffeeShop = new THREE.Mesh(this.coffeeShopGeos[siteIndex], this.coffeeShopMaterial);
+        coffeeShop.position.set(site.x - resp.cx * CHUNK_SIZE, site.groundY, site.z - resp.cz * CHUNK_SIZE);
+        coffeeShop.rotation.y = Math.atan2(site.frontX, site.frontZ);
+        terrainGroup.add(coffeeShop);
+      }
+
       const broadleafGeo = this.vegGeos.broadleaf[resp.lod];
       const blMesh = this.createInstancedMeshFromData(broadleafGeo, resp.vegetation.broadleaf);
       if (blMesh) {
@@ -1045,6 +1075,7 @@ export class ChunkStreamer {
       riverMesh,
       vegMeshes,
       boulderMeshes,
+      coffeeShop,
       fadeTerrainMat,
       fadeRiverMat,
       vegInstanceCount,
@@ -1111,5 +1142,7 @@ export class ChunkStreamer {
       this.disposeChunkRecord(chunk);
     }
     this.macroChunks.clear();
+    for (const geometry of this.coffeeShopGeos) geometry.dispose();
+    this.coffeeShopMaterial.dispose();
   }
 }

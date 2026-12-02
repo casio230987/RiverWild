@@ -11,6 +11,7 @@ import {
   computeRiverCurvilinearUv,
   doesRegionContainSideWater,
   hash2i,
+  matureTreeScale,
   mulberry32,
   sampleRiverAtZ,
   sampleTerrain,
@@ -52,7 +53,7 @@ export interface ChunkJobResponse {
   terrain: {
     positions: Float32Array;
     normals: Float32Array;
-    biomeData: Float32Array; // vec4: moisture, gravelMask, rockStrata, aboveWater
+    biomeData: Float32Array; // vec4: moisture, gravelMask, canopyPotential, aboveWater
     indices: Uint32Array;
     minY: number;
     maxY: number;
@@ -139,7 +140,7 @@ function buildTerrainGeometry(
       const b4 = idx * 4;
       biomeData[b4] = t.moisture;
       biomeData[b4 + 1] = t.gravelMask;
-      biomeData[b4 + 2] = t.rockStrata;
+      biomeData[b4 + 2] = t.canopyPotential;
       biomeData[b4 + 3] = t.height - t.waterLevel;
 
       if (y < minY) minY = y;
@@ -483,9 +484,10 @@ export function buildVegetationData(
   const shrubList: number[] = [];
   const grassList: number[] = [];
 
-  const treeSpacing = lod === 0 ? 7.8 : lod === 1 ? 11.4 : 16.5;
-  const cellsPerAxis = Math.floor(CHUNK_SIZE / treeSpacing);
+  // Thin one world-space stand for each LOD so surviving trees keep their species and position.
+  const cellsPerAxis = 18;
   const actualStep = CHUNK_SIZE / cellsPerAxis;
+  const retention = [1, 0.63, 0.30][lod] * densityScale;
 
   for (let gz = 0; gz < cellsPerAxis; gz++) {
     for (let gx = 0; gx < cellsPerAxis; gx++) {
@@ -493,14 +495,13 @@ export function buildVegetationData(
       const absGz = cz * cellsPerAxis + gz;
 
       const rKeep = hash2i(absGx, absGz, seedNum + 409);
-      if (rKeep > Math.min(1.0, densityScale * 1.12)) continue;
+      if (rKeep > retention) continue;
 
-      const jx = (hash2i(absGx, absGz, seedNum + 811) - 0.5) * 0.88;
-      const jz = (hash2i(absGx, absGz, seedNum + 1223) - 0.5) * 0.88;
+      const jx = (hash2i(absGx, absGz, seedNum + 811) - 0.5) * 0.66;
+      const jz = (hash2i(absGx, absGz, seedNum + 1223) - 0.5) * 0.66;
 
       const lx = (gx + 0.5 + jx) * actualStep;
       const lz = (gz + 0.5 + jz) * actualStep;
-      if (lx < 1 || lx > CHUNK_SIZE - 1 || lz < 1 || lz > CHUNK_SIZE - 1) continue;
 
       const wx = originX + lx;
       const wz = originZ + lz;
@@ -512,44 +513,34 @@ export function buildVegetationData(
       const aboveWater = t.height - t.waterLevel;
       if (aboveWater < 0.72 || t.gravelMask > 0.62) continue;
 
-      const [, ny] = sampleTerrainNormal(wx, wz, seedNum, 2.5);
-      // Allow hardy broadleaf trees right up to rocky cliff rims & steep jungle shoulders
-      if (ny < 0.58) continue;
-
       if (t.canopyPotential < 0.14) continue;
+      const [, ny] = sampleTerrainNormal(wx, wz, seedNum, 2.5);
+      if (ny < 0.63) continue;
       const densityRoll = hash2i(absGx, absGz, seedNum + 1601);
-      if (densityRoll > t.canopyPotential * 1.48) continue;
+      const slopeHabitat = 0.25 + 0.93 * smoothstep(0.63, 0.93, ny);
+      if (densityRoll > t.canopyPotential * slopeHabitat) continue;
 
       const rng = mulberry32(
         (Math.imul(absGx, 73856093) ^ Math.imul(absGz, 19349663) ^ seedNum) >>> 0,
       );
       const rotY = rng() * Math.PI * 2;
-      const lean = (rng() - 0.5) * 0.19;
+      const lean = (rng() - 0.5) * 0.12;
 
-      // Broadleaf-dominant Crysis tropical river forest with selective shoreline palms
-      const palmBias =
-        aboveWater < 24 && t.riverDist < t.riverHalfWidth + 52
-          ? 0.18
-          : aboveWater < 55
-            ? 0.09
-            : 0.03;
-
-      if (rng() < palmBias && lod <= 1) {
-        const scale = 0.85 + rng() * 0.78;
+      const palmBias = 0.13 * (1 - smoothstep(12, 44, aboveWater)) * smoothstep(0.56, 0.90, t.moisture);
+      if (rng() < palmBias) {
+        if (lod === 2) continue;
+        const scale = 0.85 + rng() * 0.53;
         const tintR = 0.86 + rng() * 0.12;
         const tintG = 0.94 + rng() * 0.10;
         const tintB = 0.80 + rng() * 0.14;
         palmList.push(lx, t.height - 0.3, lz, scale, rotY, lean * 1.7, tintR, tintG, tintB);
       } else {
-        const emergentBoost = rng() > 0.78 ? 1.32 : 1.0;
-        const riverLeanTree = t.riverDist < t.riverHalfWidth + 24 ? 0.92 : 1.08;
-        const heightBoost = (aboveWater < 75 ? 1.12 : 0.92) * emergentBoost * riverLeanTree;
-        const scale = (0.78 + rng() * 0.92) * heightBoost;
-        // Subtle organic chlorophyll variation around natural leaf green (never yellow or plastic emerald)
-        const hueShift = rng();
-        const tintR = 0.84 + hueShift * 0.14;
-        const tintG = 0.92 + (1 - Math.abs(hueShift - 0.5)) * 0.12;
-        const tintB = 0.78 + (1 - hueShift) * 0.16;
+        const age = rng();
+        const scale = (0.71 + 0.80 * age * age) * matureTreeScale(t, ny);
+        const hueShift = 0.6 * rng() + 0.4 * (1 - t.moisture);
+        const tintR = 0.78 + hueShift * 0.34;
+        const tintG = 0.86 + rng() * 0.19;
+        const tintB = 0.72 + (1 - hueShift) * 0.25;
         broadleafList.push(lx, t.height - 0.5, lz, scale, rotY, lean, tintR, tintG, tintB);
       }
     }
@@ -574,6 +565,7 @@ export function buildVegetationData(
         const wz = originZ + lz;
         const t = sampleTerrain(wx, wz, seedNum);
 
+        if (t.cafeTerrace > 0.45) continue;
         const inMeadowClearing = t.clearingMask > 0.14;
         const alongSideCreek = t.riverDist > t.riverHalfWidth + 16.0 && t.anyWaterShoreProx >= 1.0 && t.anyWaterShoreProx < 2.2;
         const alongRiverBank = t.riverDist <= t.riverHalfWidth + 34.0;
@@ -641,7 +633,7 @@ export function buildVegetationData(
         const wx = originX + lx;
         const wz = originZ + lz;
         const t = sampleTerrain(wx, wz, seedNum);
-        if (t.clearingMask > 0.14 || t.anyWaterShoreProx < 1.04) continue;
+        if (t.cafeTerrace > 0.35 || t.clearingMask > 0.14 || t.anyWaterShoreProx < 1.04) continue;
         const aboveWater = t.height - t.waterLevel;
         if (aboveWater < 0.65 || aboveWater > 115) continue;
 

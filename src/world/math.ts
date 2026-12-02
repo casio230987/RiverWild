@@ -43,6 +43,7 @@ export interface TerrainSample {
   canopyPotential: number; // 0..1
   tributaryMask: number; // 0..1
   clearingMask: number; // 0..1 (1 = wide flat grass-only clearing around side lake)
+  cafeTerrace: number; // Reserved ground on a café terrace and its approach
   anyWaterShoreProx: number; // < 1.0 wherever main river, branch creek, or lake water exists
   biome: BiomeId;
 }
@@ -791,13 +792,14 @@ function sampleTributaryContribution(
   const perpDist = Math.abs(wz - tribZ);
 
   const valleyWidth = 58.0 + along * 0.14;
-  const valleyFactor =
+  const reachFade = 1 - smoothstep(spacing * 0.35, spacing * 0.5, Math.abs(wz + cellIndex * spacing));
+  const valleyFactor = reachFade *
     (1.0 - smoothstep(0, valleyWidth, perpDist)) *
     smoothstep(0, 45, along) *
     (1.0 - smoothstep(320, 680, along));
 
   const streamWidth = 7.0 + (1.0 - smoothstep(0, 260, along)) * 5.0;
-  const streamCarve =
+  const streamCarve = reachFade *
     (1.0 - smoothstep(0, streamWidth, perpDist)) *
     (1.0 - smoothstep(180, 440, along));
 
@@ -808,10 +810,106 @@ function sampleTributaryContribution(
   };
 }
 
-/**
- * Sample deterministic terrain elevation, drainage, moisture, and biome at absolute world (wx, wz).
- */
+export interface CoffeeShopSite {
+  x: number;
+  z: number;
+  groundY: number;
+  frontX: number;
+  frontZ: number;
+}
+
+export const CAFE_PATH_START = 7.8;
+export const CAFE_PATH_LENGTH = 18;
+
+export function cafePathOffset(site: CoffeeShopSite, progress: number): number {
+  return Math.sign(site.frontX) * (7.5 * progress * progress + 1.4 * Math.sin(progress * Math.PI));
+}
+
+const cafeReaches = [
+  { z: -57, side: 1 },
+  { z: -220, side: -1 },
+  { z: -754, side: 1 },
+] as const;
+let cafeSeed: number;
+let cafeSites: CoffeeShopSite[] = [];
+
+/** Three dry overlooks between creek mouths. Local +Z faces the channel. */
+export function getCoffeeShopSites(seedNum: number): readonly CoffeeShopSite[] {
+  if (cafeSeed !== seedNum) {
+    cafeSites = cafeReaches.map(({ z: reachZ, side }, i) => {
+      const z = reachZ + (hash2i(i, 67, seedNum) - 0.5) * 32;
+      const river = sampleRiverAtZ(z, seedNum);
+      const setback = 32 + hash2i(i, 71, seedNum) * 10;
+      const x = river.centerX + side * (river.halfWidth + setback) / -river.tangentZ;
+      const lookAhead = 64;
+      const viewX = sampleRiverAtZ(z + lookAhead, seedNum).centerX - x;
+      const viewLength = Math.hypot(viewX, lookAhead);
+      // Sample the natural hillside before grading so cuts and fill meet its contour.
+      const groundY = sampleTerrainWithSites(x, z, seedNum, []).height;
+      return { x, z, groundY, frontX: viewX / viewLength, frontZ: lookAhead / viewLength };
+    });
+    cafeSeed = seedNum;
+  }
+  return cafeSites;
+}
+
+function ridgeProfile(distanceFromCrest: number, width: number): number {
+  const offset = distanceFromCrest / width;
+  return Math.exp(-offset * offset);
+}
+
+/** Limit the grade climbing out of a lake meadow until it rejoins the mountain flank. */
+function blendLakeFoothills(wx: number, wz: number, seedNum: number, relief: number): number {
+  if (relief <= 8) return relief;
+  // Lake centres lie about 146 m below their creek mouths, with up to 98 m of jitter.
+  // Only the two bracketing basins can reach this point within the 800 m transition.
+  const reach = Math.floor((-wz - 325 - 146) / LAKE_BASIN_SPACING);
+  for (let i = Math.max(0, reach); i <= reach + 1; i++) {
+    const lake = getSideLakeBasin(seedNum, i);
+    const distance = Math.hypot(wx - lake.lakeX, wz - lake.lakeZ);
+    if (distance >= 800) continue;
+    const fold = noise2D(wx * 0.003, wz * 0.003, seedNum + i + 2633);
+    const run = Math.max(0, distance - lake.meadowRadius * 0.82 + fold * 36);
+    const ceiling = 8 + run * (0.43 + run * 0.00055);
+    const overlap = Math.max(0, 1 - Math.abs(relief - ceiling) / 20);
+    const shoulder = Math.max(8, Math.min(relief, ceiling) - 5 * overlap * overlap);
+    relief = lerp(shoulder, relief, smoothstep(640, 800, distance));
+  }
+  return relief;
+}
+
+/** Stream terraces give way to overlapping foothills, a middle range and a high divide. */
+function sampleValleyRelief(
+  wx: number, wz: number, seedNum: number, bankDistance: number, side: number, constriction: number,
+): number {
+  if (bankDistance <= 0) return 0;
+  const flankSeed = seedNum + (side > 0 ? 503 : 709);
+  // Only the foothills follow each river bend. The outer divides have their own long axes.
+  const across = lerp(bankDistance, side * wx, smoothstep(180, 700, bankDistance));
+  const fold = noise2D(wz * 0.00125 + 3.4, across * 0.00042 + 1.8, flankSeed);
+  const spur = noise2D(wz * 0.0038 - across * 0.0014, 8.3 + across * 0.0008, flankSeed + 23);
+  const crest = ridged2D(wx * 0.00115 + fold * 0.45, wz * 0.00165, flankSeed + 51, 3);
+
+  const foothill = ridgeProfile(across - (205 + fold * 65 - spur * 92), 150);
+  const middle = ridgeProfile(across - (610 + fold * 180 + spur * 75), 265);
+  const divide = ridgeProfile(across - (1500 + fold * 345), 540);
+  const backcountry = smoothstep(720, 2500, across) * (128 + 260 * crest);
+  const hills = 17 + foothill * (60 + 52 * spur + 36 * crest)
+    + middle * (156 + 114 * crest + 58 * fold) + divide * (274 + 174 * crest) + backcountry;
+
+  const benchWidth = 28 + 12 * (1 - constriction) + 10 * spur;
+  const ledge = smoothstep(1, benchWidth, bankDistance) * (5 + 3 * crest);
+  return ledge + smoothstep(benchWidth - 7, 218 + 36 * fold, bankDistance) * hills;
+}
+
+/** Absolute coordinates are shared by detail tiles, the horizon, props and the flight planner. */
 export function sampleTerrain(wx: number, wz: number, seedNum: number): TerrainSample {
+  return sampleTerrainWithSites(wx, wz, seedNum, getCoffeeShopSites(seedNum));
+}
+
+function sampleTerrainWithSites(
+  wx: number, wz: number, seedNum: number, sites: readonly CoffeeShopSite[],
+): TerrainSample {
   const river = sampleRiverAtZ(wz, seedNum);
 
   // Perpendicular distance to meandering channel (accounting for channel slope)
@@ -820,27 +918,9 @@ export function sampleTerrain(wx: number, wz: number, seedNum: number): TerrainS
   const signedRiverOffset = rawDx * cosAngle;
   const riverDist = Math.abs(signedRiverOffset);
 
-  // Large-scale domain warp for natural tectonic tropical mountain chains
-  const warpScale = 0.00072;
-  const warpX = fbm2D(wx * warpScale, wz * warpScale, seedNum + 101, 3) * 210.0;
-  const warpZ = fbm2D(wx * warpScale + 7.3, wz * warpScale - 4.1, seedNum + 307, 3) * 210.0;
-  const qx = wx + warpX;
-  const qz = wz + warpZ;
-
-  // Layered mountain chains: sharp tectonic volcanic crests + branching spur ridges + towering 5km massif backdrop
-  const macroRidge = ridged2D(qx * 0.00118, qz * 0.00118, seedNum + 503, 5, 2.08, 0.54);
-  const secondaryHills = fbm2D(qx * 0.0029, qz * 0.0029, seedNum + 709, 4, 2.05, 0.48) * 0.5 + 0.5;
-  const peakSpire = ridged2D(qx * 0.0023 - 3.7, qz * 0.0023 + 5.2, seedNum + 613, 4, 2.12, 0.53);
-  const distantRange = ridged2D(qx * 0.00052 + 11.4, qz * 0.00052 - 7.8, seedNum + 829, 4, 2.05, 0.55);
-
-  // Valley cross-section envelope fitted cleanly to the river drainage
   const bankEdge = river.halfWidth;
+  const bankDistance = riverDist - bankEdge;
   const floodplainWidth = bankEdge + 18.0 + 14.0 * (1.0 - river.constriction);
-
-  // Dramatic tropical canyon/valley walls rising boldly from the floodplain into layered mountains
-  const valleyWallT = smoothstep(bankEdge + 3.0, bankEdge + 185.0, riverDist);
-  const distantMountainBoost = smoothstep(160.0, 620.0, riverDist);
-  const farAlpineMassif = smoothstep(750.0, 2200.0, riverDist);
 
   // Side-branching small creek + lake + wide flat grass-only meadow clearing
   const sideLake = sampleSideLakeField(wx, wz, seedNum);
@@ -851,35 +931,12 @@ export function sampleTerrain(wx: number, wz: number, seedNum: number): TerrainS
 
   // Tributary side valleys & smooth lake valley amphitheater cut gently into mountain flanks
   const trib = sampleTributaryContribution(wx, wz, seedNum, river);
-  const valleyOpenness = (1.0 - trib.valleyFactor * 0.56) * (1.0 - effectiveBowlMask * 0.84);
+  const valleyOpenness = (1.0 - trib.valleyFactor * 0.56) * (1.0 - effectiveBowlMask * 0.22);
 
-  // Base mountain elevation above water level (layered midground ridges + 350-560m distant peaks)
-  const hillHeight =
-    ((30.0 + secondaryHills * 64.0 + Math.pow(macroRidge, 1.15) * 215.0 + Math.pow(peakSpire, 1.45) * 78.0) *
-      valleyWallT +
-      Math.pow(macroRidge, 1.08) * 175.0 * distantMountainBoost +
-      Math.pow(distantRange, 1.12) * 290.0 * farAlpineMassif) *
-    valleyOpenness;
-
-  // Hydraulic erosion-like branching ravines and sharp spur ribs on mid-to-upper valley slopes
-  const gullyNoise = ridged2D(
-    wx * 0.0115 + warpX * 0.004,
-    wz * 0.0115 + warpZ * 0.004,
-    seedNum + 911,
-    4,
-    2.15,
-    0.52,
-  );
-  const microRibs = ridged2D(wx * 0.029, wz * 0.029, seedNum + 1093, 3, 2.1, 0.48);
-  const gullyMask =
-    smoothstep(bankEdge + 16, bankEdge + 115, riverDist) *
-    (1.0 - trib.streamCarve) *
-    (1.0 - effectiveMeadowMask);
-  const gullyCarve = (1.0 - gullyNoise) * 26.0 * gullyMask + (1.0 - microRibs) * 5.2 * gullyMask;
-
-  // Rock strata ledges & craggy cliff detail
+  const hillHeight = sampleValleyRelief(wx, wz, seedNum, bankDistance, Math.sign(rawDx), river.constriction);
   const fineDetail = fbm2D(wx * 0.032, wz * 0.032, seedNum + 1217, 4, 2.12, 0.48);
-  const rawElevationAboveWater = Math.max(0, hillHeight - gullyCarve) + fineDetail * 5.8 * valleyWallT * (1.0 - effectiveMeadowMask * 0.85);
+  const rawElevationAboveWater = blendLakeFoothills(wx, wz, seedNum, hillHeight * valleyOpenness)
+    + fineDetail * 3.8 * smoothstep(10, 105, bankDistance) * (1 - effectiveMeadowMask);
 
   // Subtle tilted geological shear ledges on steep slopes (avoids artificial horizontal layer-cake stripes)
   const strataPhase = Math.sin(
@@ -929,7 +986,7 @@ export function sampleTerrain(wx: number, wz: number, seedNum: number): TerrainS
     // Smooth tributary stream bed carving rising gently above main water level
     if (trib.streamCarve > 0.01) {
       const tribFloor = river.waterLevel + 0.8 + smoothstep(bankEdge, 380, riverDist) * 26.0;
-      height = lerp(height, Math.min(height, tribFloor), trib.streamCarve * 0.75);
+      height = lerp(height, Math.max(height - 9, Math.min(height, tribFloor)), trib.streamCarve);
     }
   }
 
@@ -1000,6 +1057,29 @@ export function sampleTerrain(wx: number, wz: number, seedNum: number): TerrainS
     }
   }
 
+  let cafeTerrace = 0;
+  let cafeOpening = 0;
+  for (const site of sites) {
+    const dx = wx - site.x;
+    const dz = wz - site.z;
+    if (Math.abs(dz) > 84 || Math.abs(dx) > 84) continue;
+    const across = dx * site.frontZ - dz * site.frontX;
+    const forward = dx * site.frontX + dz * site.frontZ;
+    const beyondEnds = Math.max(0, Math.abs(across) - 10);
+    const padDist = Math.hypot(beyondEnds, Math.max(0, Math.abs(forward) - 8));
+    const grade = (1 - smoothstep(2, 14, padDist)) * smoothstep(3, 13, bankDistance);
+    cafeTerrace = Math.max(cafeTerrace, grade);
+    height = lerp(height, site.groundY, grade);
+    const pathT = (forward - CAFE_PATH_START) / CAFE_PATH_LENGTH;
+    if (pathT >= 0 && pathT <= 1) {
+      const pathDist = Math.abs(across - cafePathOffset(site, pathT));
+      cafeTerrace = Math.max(cafeTerrace, 1 - smoothstep(1.2, 3.6, pathDist));
+    }
+    // Open a view upstream through the crowns; keep the trees tucked behind the veranda.
+    const openingDist = Math.hypot(beyondEnds, Math.max(0, -8 - forward, forward - 64));
+    cafeOpening = Math.max(cafeOpening, 1 - smoothstep(5, 13, openingDist));
+  }
+
   // Immediate shoreline moss & gravel zone right at the lake and creek water's edge
   let sideShoreMossGravel = 0;
   if (sideLake.inBounds) {
@@ -1054,15 +1134,16 @@ export function sampleTerrain(wx: number, wz: number, seedNum: number): TerrainS
   }
 
   // Canopy density potential (0 inside river, creeks, lakes, and the open grass-only lake clearing!)
-  const canopyNoise = fbm2D(wx * 0.014, wz * 0.014, seedNum + 2311, 2) * 0.5 + 0.5;
+  const grove = fbm2D(wx * 0.011, wz * 0.008, seedNum + 2311, 2);
+  const groveDensity = 0.48 + 0.52 * smoothstep(-0.38, 0.38, grove);
   const sideWaterClearance = smoothstep(0.95, 1.38, anyWaterShoreProx);
   const canopyPotential = clamp(
     smoothstep(0.8, 2.4, aboveWater) *
       (1.0 - gravelMask * 0.85) *
-      (1.0 - smoothstep(145.0, 230.0, aboveWater)) *
+      (1.0 - smoothstep(185.0, 430.0, aboveWater)) *
       (1.0 - effectiveClearingMask) *
       sideWaterClearance *
-      (0.55 + 0.45 * canopyNoise),
+      (1 - cafeOpening) * groveDensity,
     0,
     1,
   );
@@ -1081,6 +1162,7 @@ export function sampleTerrain(wx: number, wz: number, seedNum: number): TerrainS
     canopyPotential,
     tributaryMask: trib.valleyFactor,
     clearingMask: effectiveClearingMask,
+    cafeTerrace,
     anyWaterShoreProx,
     biome,
   };
@@ -1108,9 +1190,13 @@ export function sampleTerrainNormal(
   return [nx * invLen, ny * invLen, nz * invLen];
 }
 
-/**
- * Estimate canopy top height above terrain for flight clearance and waypoint planning.
- */
+/** Sheltered, moist slopes support taller trees than dry, exposed crests. */
+export function matureTreeScale(t: TerrainSample, normalY: number): number {
+  const exposure = smoothstep(110, 350, t.height - t.waterLevel);
+  return (0.82 + 0.26 * t.moisture) * (1 - exposure * 0.35) * (0.76 + 0.24 * smoothstep(0.62, 0.94, normalY));
+}
+
+/** Estimate overhead clearance using the same habitats as the streamed forest. */
 export function estimateCanopyTop(wx: number, wz: number, seedNum: number): {
   groundY: number;
   waterY: number;
@@ -1120,13 +1206,13 @@ export function estimateCanopyTop(wx: number, wz: number, seedNum: number): {
 } {
   const t = sampleTerrain(wx, wz, seedNum);
   const [, ny] = sampleTerrainNormal(wx, wz, seedNum, 4.0);
-  const slopeTreeFactor = smoothstep(0.68, 0.86, ny);
-  const treeHeight = t.canopyPotential * slopeTreeFactor * 22.0;
+  const treeCover = smoothstep(0, 0.14, t.canopyPotential) * smoothstep(0.58, 0.65, ny);
+  const treeHeight = 25 * matureTreeScale(t, ny) * treeCover;
   const surfaceY = Math.max(t.height, t.waterLevel);
   return {
     groundY: t.height,
     waterY: t.waterLevel,
-    canopyTopY: surfaceY + treeHeight,
+    canopyTopY: surfaceY + Math.max(treeHeight, 6.5 * t.cafeTerrace),
     riverDist: t.riverDist,
     riverHalfWidth: t.riverHalfWidth,
   };

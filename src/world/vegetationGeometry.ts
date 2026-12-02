@@ -163,8 +163,8 @@ function createArchedCard(
 /**
  * Organic 3D domed leaf-cluster cap (replaces flat billboard planes for realistic volumetric tree crowns).
  */
-function createLeafClusterDome(width: number, height: number, domeDepth: number): THREE.BufferGeometry {
-  const geo = new THREE.PlaneGeometry(width, height, 3, 3);
+function createLeafClusterDome(width: number, height: number, domeDepth: number, segments = 3): THREE.BufferGeometry {
+  const geo = new THREE.PlaneGeometry(width, height, segments, segments);
   const pos = geo.getAttribute('position');
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
@@ -463,7 +463,7 @@ function createFoliageAtlasTexture(maxAnisotropy: number): THREE.CanvasTexture {
       }
     }
 
-    // Layer 2: Natural chlorophyll leaf-green compound leaflets (R/G ~ 0.64, B/G ~ 0.25 matching reference foliage)
+    // Cooler interior leaves and olive tips on the outside of each crown.
     for (let i = 0; i < twigTips.length; i++) {
       const [lx, ly, ang] = twigTips[i];
       const distFromCenter = Math.hypot(lx - 256, ly - 760) / 235;
@@ -473,9 +473,9 @@ function createFoliageAtlasTexture(maxAnisotropy: number): THREE.CanvasTexture {
         const a = ang + (rng() - 0.5) * 1.5;
         const len = 24 + rng() * 26;
         const wid = 7 + rng() * 6.5;
-        const r = 50 + sunBoost * 52 + rng() * 16;
-        const g = 84 + sunBoost * 70 + rng() * 20;
-        const b = 20 + sunBoost * 18 + rng() * 10;
+        const r = 44 + sunBoost * 45 + rng() * 18;
+        const g = 78 + sunBoost * 54 + rng() * 20;
+        const b = 34 + sunBoost * 24 + rng() * 13;
         drawPointedLeaf(
           lx + (rng() - 0.5) * 36,
           ly + (rng() - 0.5) * 36,
@@ -645,235 +645,71 @@ function createFoliageAtlasTexture(maxAnisotropy: number): THREE.CanvasTexture {
   return tex;
 }
 
-/**
- * Broadleaf Rainforest Giant (3 LODs):
- * - LOD 0: Fluted 4-fin buttressed curved trunk + 6 forked primary/secondary boughs
- *          + 28 curved domed foliage sprig clusters with spherical-blended normals & crown AO
- * - LOD 1: Buttressed trunk + 4 boughs + 11 volumetric foliage clusters
- * - LOD 2: Coarse distant canopy dome silhouette for mountain ridges
- */
+/** A spreading montane broadleaf. Every LOD uses the same forks and outer crown lobes. */
 function buildBroadleafLods(): [THREE.BufferGeometry, THREE.BufferGeometry, THREE.BufferGeometry] {
-  const mat = new THREE.Matrix4();
-  const quat = new THREE.Quaternion();
-  const euler = new THREE.Euler();
-  const pos = new THREE.Vector3();
+  // Azimuth, height of fork, horizontal reach and rise of each primary bough (metres).
+  const boughs = [
+    [0.25, 4.8, 5.5, 4.6], [1.53, 5.6, 4.9, 5.1], [2.91, 6.2, 5.8, 4.7],
+    [4.22, 7.0, 4.6, 5.0], [5.46, 7.8, 4.2, 4.2],
+  ];
+  const crownCenter = new THREE.Vector3(0.3, 11.3, 0);
+  const identity = new THREE.Matrix4();
+  const matrix = new THREE.Matrix4();
+  const euler = new THREE.Euler(0, 0, 0, 'YXZ');
+  const rotation = new THREE.Quaternion();
+  const position = new THREE.Vector3();
   const scale = new THREE.Vector3();
 
-  // --- LOD 0 (Near Botanical Hero Tree) ---
-  const lod0 = createEmptyPart();
-  const trunkGeo = createButtressedTrunk(
-    [
-      new THREE.Vector3(0, -0.45, 0),
-      new THREE.Vector3(0.18, 2.8, -0.14),
-      new THREE.Vector3(-0.16, 6.2, 0.20),
-      new THREE.Vector3(0.08, 10.2, 0.06),
-      new THREE.Vector3(-0.04, 12.2, -0.06),
-    ],
-    0.38,
-    0.16,
-    7,
-    7,
-    2,
-  );
-  mat.identity();
-  appendGeometry(lod0, trunkGeo, mat, 0, [0, 0], [1, 1], 0.0, 0.012);
-  trunkGeo.dispose();
+  function build(lod: number): THREE.BufferGeometry {
+    const part = createEmptyPart();
+    const sprig = createLeafClusterDome(5.4, 4.6, 1.2, 3 - lod);
 
-  // 6 organic curved primary & upper limbs
-  const limbConfigs = [
-    { h: 6.4, yaw: 0.25, tilt: 0.92, len: 5.2, r0: 0.24 },
-    { h: 7.3, yaw: 1.48, tilt: 0.85, len: 4.9, r0: 0.22 },
-    { h: 8.0, yaw: 2.72, tilt: 0.88, len: 5.0, r0: 0.22 },
-    { h: 8.6, yaw: 3.95, tilt: 0.82, len: 4.6, r0: 0.2 },
-    { h: 9.4, yaw: 5.18, tilt: 0.78, len: 4.3, r0: 0.19 },
-    { h: 10.4, yaw: 0.9, tilt: 0.56, len: 3.6, r0: 0.16 },
-  ];
+    function wood(points: THREE.Vector3[], baseRadius: number, tipRadius: number, buttresses = 0) {
+      const stem = createButtressedTrunk(points, baseRadius, tipRadius, 6 - lod, 5 - lod, buttresses);
+      appendGeometry(part, stem, identity, 0, [0, 0], [1, 1], 0, 0.012);
+      stem.dispose();
+    }
 
-  const limbCyl = new THREE.CylinderGeometry(0.055, 0.22, 1.0, 5, 2);
-  limbCyl.translate(0, 0.5, 0);
-  const subCyl = new THREE.CylinderGeometry(0.035, 0.11, 1.0, 4, 1);
-  subCyl.translate(0, 0.5, 0);
+    function leaves(x: number, y: number, z: number, yaw: number, pitch: number, size: number) {
+      rotation.setFromEuler(euler.set(pitch, yaw, 0, 'YXZ'));
+      matrix.compose(position.set(x, y, z), rotation, scale.set(size * 1.2, size, size));
+      appendGeometry(part, sprig, matrix, 1, [0, 0], [0.5, 0.5], 0.13, 0.05, crownCenter, 7.2, 0.72);
+    }
 
-  for (const l of limbConfigs) {
-    euler.set(l.tilt, l.yaw, 0, 'YXZ');
-    quat.setFromEuler(euler);
-    pos.set(0, l.h, 0);
-    scale.set(l.r0 / 0.22, l.len, l.r0 / 0.22);
-    mat.compose(pos, quat, scale);
-    appendGeometry(lod0, limbCyl, mat, 0, [0, 0], [1, 1], 0.04, 0.018);
+    wood([
+      new THREE.Vector3(0, -0.6, 0), new THREE.Vector3(-0.18, 3.4, 0.14),
+      new THREE.Vector3(0.34, 7.5, -0.10), new THREE.Vector3(0.62, 12.3, 0.12),
+    ], 0.52, 0.13, 4);
 
-    // Forked secondary branchlet near outer third of each bough
-    const dir = new THREE.Vector3(0, 1, 0).applyQuaternion(quat);
-    pos.set(0, l.h, 0).addScaledVector(dir, l.len * 0.62);
-    euler.set(l.tilt - 0.34, l.yaw + 0.55, 0, 'YXZ');
-    quat.setFromEuler(euler);
-    scale.set(1, l.len * 0.52, 1);
-    mat.compose(pos, quat, scale);
-    appendGeometry(lod0, subCyl, mat, 0, [0, 0], [1, 1], 0.08, 0.022);
+    for (const [yaw, forkY, reach, rise] of boughs) {
+      const dx = Math.sin(yaw);
+      const dz = Math.cos(yaw);
+      const elbow = new THREE.Vector3(dx * reach * 0.48, forkY + rise * 0.25, dz * reach * 0.48);
+      const tip = new THREE.Vector3(dx * reach, forkY + rise, dz * reach);
+      const forkX = Math.sin(yaw + 0.68) * reach * 0.78;
+      const forkZ = Math.cos(yaw + 0.68) * reach * 0.78;
+      if (lod < 2) {
+        wood([new THREE.Vector3(0.16, forkY, 0), elbow, tip], 0.32, 0.065);
+        if (lod === 0) {
+          wood([elbow, new THREE.Vector3(forkX, tip.y + 1.1, forkZ)], 0.19, 0.045);
+        }
+      }
+      leaves(tip.x, tip.y + 0.6, tip.z, yaw, 0.45, lod === 2 ? 1.36 : 1.14);
+      if (lod < 2) {
+        leaves(forkX, tip.y + 1.4, forkZ, yaw + 1.9, 0.63, 1.12);
+        leaves(tip.x * 0.64, tip.y + 1.7, tip.z * 0.64, yaw + 0.4, 1.02, 1.23);
+      }
+      if (lod === 0) {
+        leaves(tip.x * 0.93, tip.y + 0.4, tip.z * 0.93, yaw + 1.43, 0.12, 0.94);
+      }
+    }
+    leaves(0.7, 12.9, 0.3, 0.4, 0.15, 1.5);
+    leaves(0.6, 13.2, -0.3, 2.1, 0.38, 1.4);
+    leaves(0.4, 14.1, 0, 1.3, 1.09, 1.22);
+    sprig.dispose();
+    return finalizePart(part);
   }
-  limbCyl.dispose();
-  subCyl.dispose();
-
-  // 32 irregular tiered 3D domed foliage sprig clusters forming a lush multi-level riverbank jungle crown
-  const sprigDome = createLeafClusterDome(4.8, 4.5, 0.95);
-  const crownCenter = new THREE.Vector3(0.0, 10.6, 0.0);
-  const crownRadius = 6.8;
-
-  const crownClusters: Array<[number, number, number, number, number, number]> = [
-    // Low overhanging bough foliage draping down toward riverbank grass & boulders
-    [3.8, 4.9, 1.9, 0.45, 0.44, 1.06],
-    [-3.6, 5.3, 2.2, 2.25, 0.46, 1.08],
-    [-2.5, 5.1, -3.5, 4.15, 0.44, 1.04],
-    [3.0, 5.6, -3.1, 5.35, 0.42, 1.02],
-    [0.8, 5.8, 3.7, 1.25, 0.40, 1.02],
-    [-3.7, 6.2, -1.2, 3.35, 0.44, 1.02],
-    // Lower asymmetrical bough skirts
-    [3.9, 8.2, 1.4, 0.25, 0.62, 1.14],
-    [1.6, 8.5, 4.0, 1.35, 0.58, 1.10],
-    [-2.9, 8.8, 2.9, 2.35, 0.6, 1.16],
-    [-4.2, 8.6, -0.9, 3.25, 0.55, 1.10],
-    [-1.8, 9.1, -3.8, 4.35, 0.58, 1.12],
-    [2.6, 8.9, -3.1, 5.45, 0.52, 1.08],
-    // Mid-crown rich overlapping tiers
-    [3.1, 11.1, 1.9, 0.7, 0.35, 1.18],
-    [0.5, 11.4, 3.6, 1.65, 0.38, 1.16],
-    [-2.7, 11.6, 2.2, 2.6, 0.34, 1.2],
-    [-3.4, 11.3, -1.6, 3.65, 0.38, 1.14],
-    [-1.1, 11.8, -3.5, 4.6, 0.36, 1.16],
-    [2.6, 11.5, -2.2, 5.7, 0.34, 1.16],
-    // Vertical cross-baffles deep inside crown (eliminates see-through gaps from below)
-    [0.9, 10.6, 0.7, 0.4, 0.05, 1.18],
-    [-1.0, 10.8, -0.6, 1.95, 0.05, 1.2],
-    [0.4, 11.1, -1.1, 3.1, -0.08, 1.12],
-    [-0.8, 10.9, 1.0, 4.7, -0.05, 1.14],
-    // Upper sunlit canopy dome & emergent crown spires
-    [2.1, 13.0, 1.0, 0.9, 0.85, 1.1],
-    [-1.9, 13.2, 1.4, 2.5, 0.82, 1.12],
-    [-1.7, 13.4, -1.6, 4.1, 0.88, 1.08],
-    [1.8, 13.1, -1.4, 5.5, 0.84, 1.06],
-    [0.2, 13.5, 2.2, 0.1, 0.76, 1.06],
-    [-0.3, 13.7, -2.1, 3.2, 0.78, 1.04],
-    // Sun-kissed emergent cap clusters (asymmetrical rainforest profile)
-    [0.8, 14.8, 0.4, 0.6, 1.18, 1.1],
-    [-0.9, 14.6, -0.5, 2.9, 1.12, 1.06],
-    [0.1, 15.5, -0.1, 1.5, 1.32, 0.98],
-    [1.4, 14.2, -0.8, 4.8, 1.05, 0.96],
-  ];
-
-  for (const [cx, cy, cz, yaw, pitch, sc] of crownClusters) {
-    euler.set(pitch, yaw, 0, 'YXZ');
-    quat.setFromEuler(euler);
-    pos.set(cx, cy, cz);
-    scale.set(sc, sc, sc);
-    mat.compose(pos, quat, scale);
-    appendGeometry(
-      lod0,
-      sprigDome,
-      mat,
-      1,
-      [0, 0],
-      [0.5, 0.5],
-      0.14,
-      0.055,
-      crownCenter,
-      crownRadius,
-      0.68,
-    );
-  }
-  sprigDome.dispose();
-
-  // --- LOD 1 (Mid Rainforest Silhouette) ---
-  const lod1 = createEmptyPart();
-  const midTrunk = createButtressedTrunk(
-    [
-      new THREE.Vector3(0, -0.4, 0),
-      new THREE.Vector3(0.15, 5.2, -0.1),
-      new THREE.Vector3(0, 10.8, 0),
-    ],
-    0.38,
-    0.17,
-    6,
-    4,
-    2,
-  );
-  mat.identity();
-  appendGeometry(lod1, midTrunk, mat, 0, [0, 0], [1, 1], 0, 0.012);
-  midTrunk.dispose();
-
-  const midDome = createLeafClusterDome(6.6, 6.2, 1.15);
-  const midClusters: Array<[number, number, number, number, number, number]> = [
-    [2.9, 6.4, 1.6, 0.5, 0.48, 1.04],
-    [-2.8, 6.8, -1.5, 3.6, 0.48, 1.04],
-    [2.6, 9.8, 1.2, 0.4, 0.55, 1.06],
-    [-2.5, 10.0, 1.5, 2.3, 0.55, 1.08],
-    [-1.4, 10.2, -2.5, 4.1, 0.52, 1.06],
-    [2.0, 10.1, -2.1, 5.4, 0.52, 1.04],
-    [0.0, 11.4, 0.0, 0.3, 0.0, 1.16],
-    [0.0, 11.4, 0.0, 1.87, 0.0, 1.16],
-    [1.3, 12.6, 0.8, 1.1, 0.92, 1.04],
-    [-1.4, 12.8, -0.7, 4.2, 0.92, 1.02],
-    [0.1, 14.1, 0.1, 0.6, 1.26, 1.04],
-  ];
-  for (const [cx, cy, cz, yaw, pitch, sc] of midClusters) {
-    euler.set(pitch, yaw, 0, 'YXZ');
-    quat.setFromEuler(euler);
-    pos.set(cx, cy, cz);
-    scale.set(sc, sc, sc);
-    mat.compose(pos, quat, scale);
-    appendGeometry(
-      lod1,
-      midDome,
-      mat,
-      1,
-      [0, 0],
-      [0.5, 0.5],
-      0.16,
-      0.05,
-      crownCenter,
-      crownRadius,
-      0.72,
-    );
-  }
-  midDome.dispose();
-
-  // --- LOD 2 (Far Ridge Canopy Cluster) ---
-  const lod2 = createEmptyPart();
-  const farTrunk = new THREE.CylinderGeometry(0.28, 0.6, 10.5, 4, 1);
-  farTrunk.translate(0, 5.2, 0);
-  mat.identity();
-  appendGeometry(lod2, farTrunk, mat, 0, [0, 0], [1, 1], 0, 0.01);
-  farTrunk.dispose();
-
-  const farDome = createLeafClusterDome(9.8, 8.6, 1.4);
-  const farCards: Array<[number, number, number, number, number]> = [
-    [0, 11.6, 0, 0.2, 0],
-    [0, 11.6, 0, 1.77, 0],
-    [0, 13.4, 0, 0.7, 1.32],
-    [1.6, 11.8, 1.2, 0.9, 0.55],
-  ];
-  for (const [cx, cy, cz, yaw, pitch] of farCards) {
-    euler.set(pitch, yaw, 0, 'YXZ');
-    quat.setFromEuler(euler);
-    pos.set(cx, cy, cz);
-    scale.set(1, 1, 1);
-    mat.compose(pos, quat, scale);
-    appendGeometry(
-      lod2,
-      farDome,
-      mat,
-      1,
-      [0, 0],
-      [0.5, 0.5],
-      0.15,
-      0.04,
-      crownCenter,
-      crownRadius,
-      0.75,
-    );
-  }
-  farDome.dispose();
-
-  return [finalizePart(lod0), finalizePart(lod1), finalizePart(lod2)];
+  return [build(0), build(1), build(2)];
 }
 
 /**

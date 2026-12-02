@@ -552,6 +552,7 @@ export class RiverwildEngine {
       this.boulderGeos,
       this.seedNum,
       this.isSoftwareGl,
+      this.sharedUniforms,
     );
 
     // Drifting leaves/water plants (on water surface) & 3 independent freshwater fish species (underwater)

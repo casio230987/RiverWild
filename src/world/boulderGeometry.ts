@@ -369,7 +369,7 @@ export function buildChunkBoulders(
       // Only spawn boulders within river channel, shoreline, grassy banks, and cliff bases
       if (t.riverDist > t.riverHalfWidth + 46.0) continue;
       // Keep open grass-only lakeside clearings and narrow branching creeks clean of cluttering boulders
-      if (t.clearingMask > 0.14) continue;
+      if (t.clearingMask > 0.14 || t.cafeTerrace > 0.35) continue;
       if (t.riverDist > t.riverHalfWidth && t.anyWaterShoreProx < 1.15) continue;
 
       const rng = mulberry32(

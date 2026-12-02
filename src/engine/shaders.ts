@@ -384,7 +384,7 @@ export function createTerrainMaterial(
       uChunkFade: { value: 1.0 },
     },
     vertexShader: /* glsl */ `
-      in vec4 aBiome; // moisture, gravelMask, rockStrata, aboveWater
+      in vec4 aBiome; // moisture, gravelMask, canopyPotential, aboveWater
 
       out vec3 vRelPos;
       out vec3 vNormal;
@@ -717,7 +717,7 @@ export function createTerrainMaterial(
 
         float moisture = vBiome.x;
         float gravelMask = vBiome.y;
-        float rockStrataAttr = vBiome.z;
+        float forestCover = vBiome.z;
         float aboveWater = vBiome.w;
 
         // Multi-scale macro geological & moisture variation
@@ -728,12 +728,12 @@ export function createTerrainMaterial(
         float diagShear = fbmNoise(vec2((wrappedPos.x + wrappedPos.z) * 0.016 + wrappedPos.y * 0.011, wrappedPos.y * 0.024 - (wrappedPos.x - wrappedPos.z) * 0.012));
         float fineMix = 1.0 - smoothstep(120.0, 580.0, dist);
 
-        // Sharp botanical-cap to sheer-karst transition (organic rugged edge between forest & rock pillars)
+        // Expose rock on steep spurs and high divides; carry forest over the gentler crests.
         float slope = 1.0 - clamp(N.y, 0.0, 1.0);
-        float rockBreakNoise = (midVar - 0.5) * 0.14 + (cliffFoliageNoise - 0.5) * 0.14 + (diagShear - 0.5) * 0.09 + (rockStrataAttr - 0.5) * 0.06;
-        float rockMask = smoothstep(0.19, 0.34, slope + rockBreakNoise);
-        float highAlpineRock = smoothstep(155.0, 305.0, aboveWater) * 0.72;
-        rockMask = clamp(rockMask + highAlpineRock, 0.0, 1.0);
+        float rockBreakNoise = (midVar - 0.5) * 0.14 + (cliffFoliageNoise - 0.5) * 0.14 + (diagShear - 0.5) * 0.13;
+        float rockMask = smoothstep(0.22, 0.42, slope + rockBreakNoise);
+        float exposedCrest = smoothstep(300.0, 510.0, aboveWater) * (1.0 - forestCover);
+        rockMask = mix(rockMask, 1.0, exposedCrest * (0.25 + 0.50 * smoothstep(0.08, 0.30, slope)));
 
         // 1) Non-repeating tropical karst cliff PBR (Voronoi columns, fractured blocks & fissure moss)
         vec3 rockAlb = vec3(0.0);
@@ -799,10 +799,11 @@ export function createTerrainMaterial(
         vec3 dampSoilTint = mix(vec3(1.12, 1.07, 0.94), vec3(0.90, 0.96, 0.82), moisture * 0.55);
         forestAlb *= dampSoilTint * mix(0.88, 1.18, macroVar);
         vec3 montaneScrub = mix(vec3(0.085, 0.132, 0.056), vec3(0.135, 0.172, 0.082), midVar);
-        forestAlb = mix(forestAlb, montaneScrub, smoothstep(115.0, 240.0, aboveWater) * 0.65);
+        forestAlb = mix(forestAlb, montaneScrub, smoothstep(175.0, 385.0, aboveWater) * (1.0 - forestCover) * 0.65);
 
         // Distant rainforest canopy crown micro-texture on macro mountains beyond 3D tree distance!
-        float farCanopyMix = smoothstep(uDetailFadeDist * 0.58, uDetailFadeDist * 1.15, dist) * (1.0 - rockMask);
+        float farCanopyMix = smoothstep(uDetailFadeDist * 0.58, uDetailFadeDist * 1.15, dist)
+          * (1.0 - rockMask) * smoothstep(0.08, 0.65, forestCover);
         vec2 canopyNormalBump = vec2(0.0);
         if (farCanopyMix > 0.01) {
           float cScale = 0.095;
@@ -919,6 +920,63 @@ export function createTerrainMaterial(
           sh.y
         );
         fragColor = vec4(color, 1.0);
+      }
+    `,
+  });
+}
+
+/** Vertex-painted timber and stone, with a little emission on glazing and lamps. */
+export function createCoffeeShopMaterial(shared: SharedLightingUniforms): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    vertexColors: true,
+    uniforms: { ...shared },
+    vertexShader: /* glsl */ `
+      in vec2 aFinish; // pattern (0 plain, 1..3 wood grain axes, 4 stone), emission
+      out vec3 vPaint;
+      out vec2 vFinish;
+      out vec3 vLocalPos;
+      out vec3 vRelPos;
+      out vec3 vNormal;
+      void main() {
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vRelPos = worldPos.xyz;
+        vNormal = mat3(modelMatrix) * normal;
+        vPaint = color;
+        vFinish = aFinish;
+        vLocalPos = position;
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+      uniform vec3 uSunDir, uSunColor, uSkyColor, uGroundFillColor;
+      uniform float uHorizonFadeStart, uHorizonFadeEnd;
+      in vec3 vPaint, vRelPos, vNormal, vLocalPos;
+      in vec2 vFinish;
+      out vec4 fragColor;
+      ${GLSL_NOISE_AND_SKY}
+      ${GLSL_SHADOW_SAMPLE}
+      void main() {
+        vec3 n = normalize(vNormal);
+        vec2 shadow = sampleSunAndMountainShadow(vRelPos, n, uSunDir);
+        vec3 fill = mix(uGroundFillColor, uSkyColor, n.y * 0.5 + 0.5) * 0.48;
+        vec3 sun = uSunColor * (2.1 * max(0.0, dot(n, uSunDir)) * min(shadow.x, shadow.y));
+        vec3 albedo = vPaint;
+        vec3 p = vLocalPos;
+        if (vFinish.x > 3.5) {
+          vec2 face = vec2(p.x + p.y * 0.7, p.z + p.y * 0.4);
+          albedo *= 0.68 + 0.39 * vnoise(face * 3.8) + 0.23 * vnoise(face * 23.0);
+        } else if (vFinish.x > 0.5) {
+          vec2 grain = vec2(p.x, p.y + p.z);
+          if (vFinish.x > 2.5) grain = vec2(p.z, p.x + p.y);
+          else if (vFinish.x > 1.5) grain = vec2(p.y, p.z + p.x);
+          float knot = vnoise(grain * vec2(0.7, 2.6));
+          albedo *= 0.77 + 0.41 * vnoise(grain * vec2(0.9, 32.0) + vec2(0.0, knot * 3.2));
+        }
+        vec3 lit = albedo * (fill + sun + vec3(vFinish.y));
+        fragColor = vec4(applyAerialAndHorizon(lit, vRelPos, cameraPosition, uSunDir,
+          distance(vRelPos, cameraPosition), uHorizonFadeStart, uHorizonFadeEnd, 1.0, shadow.y), 1.0);
       }
     `,
   });
